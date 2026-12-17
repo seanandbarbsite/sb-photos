@@ -1,0 +1,37 @@
+# Copies listing photos for seanandbarb.com from MLS Grid into Cloudflare R2, shrunk to 1024 px WebP.
+# Run logs print counts only. The script is photos.mjs.
+name: Listing photos
+
+on:
+  schedule:
+    # Every hour at :35, between the site's listing syncs at :23.
+    - cron: '35 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: photos
+  cancel-in-progress: false
+
+jobs:
+  photos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Copy photos
+        env:
+          MLSGRID_TOKEN: ${{ secrets.MLSGRID_TOKEN }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          R2_KEY_ID: ${{ secrets.R2_KEY_ID }}
+          R2_SECRET: ${{ secrets.R2_SECRET }}
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
+          IDX_DB_ID: ${{ vars.IDX_DB_ID }}
+        run: node photos.mjs

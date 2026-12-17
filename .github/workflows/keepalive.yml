@@ -1,0 +1,19 @@
+# GitHub pauses scheduled jobs in a repo with no activity for 60 days.
+# Once a month this turns the photo job back on, so it never stops on its own.
+name: Keep photo job on
+
+on:
+  schedule:
+    - cron: '7 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT repos/${{ github.repository }}/actions/workflows/photos.yml/enable && echo "photo job is on"
