@@ -15,15 +15,15 @@
 //  - the job pauses while the site's own listing sync is running
 //
 // Secrets: MLSGRID_TOKEN, CF_API_TOKEN (D1 edit), R2_KEY_ID, R2_SECRET (R2 object read and write on sb-photos).
-// Variables: CF_ACCOUNT_ID, IDX_DB_ID. Without the secrets the run ends quietly.
+// Without the secrets the run ends quietly.
 
 import crypto from 'node:crypto';
 import sharp from 'sharp';
 import { AwsClient } from 'aws4fetch';
 
 const E = process.env;
-const ACCOUNT = E.CF_ACCOUNT_ID || '';
-const DB = E.IDX_DB_ID || '';
+const ACCOUNT = E.CF_ACCOUNT_ID || '48c14d822f17db9187c7cfb24aafbe02'; // ids, not secrets; the tokens are the secrets
+const DB = E.IDX_DB_ID || '7a32fe3b-84ca-4807-add3-cb4658613550';
 const MLS_TOKEN = E.MLSGRID_TOKEN || '';
 const CF_TOKEN = E.CF_API_TOKEN || '';
 const BUCKET = 'sb-photos';
@@ -35,7 +35,7 @@ const CALL_CAP = Number(E.PHOTO_CALL_CAP || 1100);
 const BUDGET_MS = Number(E.PHOTO_BUDGET_MIN || 36) * 60000;
 const MAX_PHOTOS = 60;
 const T0 = Date.now();
-const SECRETS = [MLS_TOKEN, CF_TOKEN, E.R2_KEY_ID, E.R2_SECRET, ACCOUNT, DB].filter((x) => x && x.length > 3);
+const SECRETS = [MLS_TOKEN, CF_TOKEN, E.R2_KEY_ID, E.R2_SECRET].filter((x) => x && x.length > 3);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = (s) => console.log(s);
