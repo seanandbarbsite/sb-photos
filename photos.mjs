@@ -209,11 +209,11 @@ async function main(){
     const skip = new Set();
     while (timeLeft() > 90000 && calls < CALL_CAP){
       await heartbeat();
-      // Order, Sean's pick Dec 18: homes listed in the last 3 days first, then $500K and up, then the rest, newest first in each.
+      // Order, Sean's picks Dec 18: Premier Sotheby's homes over $800K in the 4 home page cities first (home page cards), then homes listed in the last 3 days first, then $500K and up, then the rest, newest first in each.
       // A home is due when it has no photos yet or changed since its photos were copied.
       const not = skip.size ? ' AND l.listing_key NOT IN (' + [...skip].map(lit).join(',') + ')' : '';
       const cands = await rows('SELECT l.listing_key, l.listing_id, l.mod_ts, p.keys FROM listings l LEFT JOIN photo_state p ON p.listing_key = l.listing_key'
-        + " WHERE (p.listing_key IS NULL OR p.mod_ts IS NULL OR p.mod_ts != COALESCE(l.mod_ts, ''))" + not + " ORDER BY CASE WHEN l.list_date >= date('now', '-3 day') THEN 0 WHEN l.price >= 500000 THEN 1 ELSE 2 END, l.list_date DESC LIMIT 25");
+        + " WHERE (p.listing_key IS NULL OR p.mod_ts IS NULL OR p.mod_ts != COALESCE(l.mod_ts, ''))" + not + " ORDER BY CASE WHEN l.status = 'Active' AND l.price > 800000 AND UPPER(l.city) IN ('WINTER GARDEN', 'ORLANDO', 'WINDERMERE', 'WINTER PARK') AND UPPER(l.office_name) LIKE '%PREMIER SOTHEBY%' THEN 0 WHEN l.list_date >= date('now', '-3 day') THEN 1 WHEN l.price >= 500000 THEN 2 ELSE 3 END, l.list_date DESC LIMIT 25");
       if (!cands.length) break;
       cands.forEach((c) => skip.add(c.listing_key));
       const recs = await mlsQuery(cands.map((c) => c.listing_id));
