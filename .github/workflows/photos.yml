@@ -1,15 +1,25 @@
 # Copies listing photos for seanandbarb.com from MLS Grid into Cloudflare R2, shrunk to 1024 px WebP.
-# Run logs print counts only. The script is photos.mjs.
+# Run logs print counts only. The script is photos.mjs; the shared MLS Grid budget is budget.mjs.
+#
+# A run lasts up to 5.5 hours and then starts the next one, so the copy keeps going around the clock.
+# The hourly schedule is a backup in case a hand-off is missed. Only one run goes at a time.
+# Limits are repository variables (Settings, Secrets and variables, Actions, Variables). Leave them
+# unset to use the defaults in budget.mjs.
 name: Listing photos
 
 on:
   schedule:
-    # Every hour at :35, between the site's listing syncs at :23.
     - cron: '35 * * * *'
   workflow_dispatch:
+    inputs:
+      homes:
+        description: 'Dry run: stop after this many homes (leave empty for a normal run)'
+        required: false
+        default: ''
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: photos
@@ -18,7 +28,7 @@ concurrency:
 jobs:
   photos:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 345
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -32,4 +42,22 @@ jobs:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           R2_KEY_ID: ${{ secrets.R2_KEY_ID }}
           R2_SECRET: ${{ secrets.R2_SECRET }}
+          PHOTO_HOMES_LIMIT: ${{ inputs.homes }}
+          PHOTO_BUDGET_MIN: ${{ inputs.homes && '30' || '330' }}
+          MLS_REQ_PER_SEC: ${{ vars.MLS_REQ_PER_SEC }}
+          MLS_HOUR_REQS: ${{ vars.MLS_HOUR_REQS }}
+          MLS_HOUR_GB: ${{ vars.MLS_HOUR_GB }}
+          MLS_DAY_REQS: ${{ vars.MLS_DAY_REQS }}
+          MLS_DAY_GB: ${{ vars.MLS_DAY_GB }}
+          MLS_FEED_HOUR_REQS: ${{ vars.MLS_FEED_HOUR_REQS }}
+          MLS_FEED_HOUR_GB: ${{ vars.MLS_FEED_HOUR_GB }}
+          MLS_FEED_DAY_REQS: ${{ vars.MLS_FEED_DAY_REQS }}
+          MLS_FEED_DAY_GB: ${{ vars.MLS_FEED_DAY_GB }}
+          PHOTO_SOURCE: ${{ vars.PHOTO_SOURCE }}
         run: node photos.mjs
+      - name: Start the next run
+        # Normal runs on main only. Not after a dry run, and not when the job stopped on 429 replies.
+        if: success() && github.ref == 'refs/heads/main' && inputs.homes == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run photos.yml --ref main --repo "$GITHUB_REPOSITORY"
