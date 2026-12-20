@@ -109,14 +109,16 @@ async function r2List(prefix, delimiter){
 let calls = 0, lastCall = 0, in429 = 0, avgPhoto = 1.5e6, photoBytes = 0, photoCount = 0;
 const budget = makeBudget(d1, rows);
 class Stop extends Error {}
-// Wait for our turn: the per second gap, then room in the shared hourly and daily budget.
+// Wait for our turn: the listing feed first (heartbeat), then room in the shared budget, then the per second gap.
+let lastBeat = 0;
 async function pace(expectBytes){
   if (calls >= CALL_CAP) throw new Stop('call cap reached');
   for (;;){
+    if (Date.now() - lastBeat > 10000) await heartbeat();
     const room = backfillRoom(L, budget.used());
     if (room.reqs >= 1 && room.bytes >= expectBytes) break;
     if (timeLeft() < 120000) throw new Stop('budget for this hour or day is used, the next run carries on');
-    await budget.flush(); await heartbeat();
+    await budget.flush();
     const again = backfillRoom(L, budget.used());
     if (again.reqs >= 1 && again.bytes >= expectBytes) break;
     log('budget used for now, waiting a minute');
@@ -126,39 +128,45 @@ async function pace(expectBytes){
   if (wait > 0) await sleep(wait);
   lastCall = Date.now(); calls++;
 }
+const count = (bytes) => budget.add(bytes).catch((e) => log('budget not saved yet: ' + safe(e)));
 // A 429 means slow down. Wait as long as MLS Grid asks, and stop the backfill after 3 in a row.
 async function on429(r){
   in429++;
-  const ra = Number(r.headers.get('retry-after'));
-  const waitMs = Math.min(15 * 60000, (Number.isFinite(ra) && ra > 0 ? ra * 1000 : 60000) * in429);
   if (in429 >= 3){
     await d1([{ sql: "INSERT OR REPLACE INTO sync_state (k, v) VALUES ('photo_halt', " + lit(new Date().toISOString()) + ')' }]).catch(() => {});
     await d1([{ sql: "INSERT INTO bridge_events (at, crew, kind, summary) VALUES (" + lit(new Date().toISOString()) + ", 'Scotty', 'alert', 'Photo backfill stopped after 3 MLS Grid 429 replies in a row. Clear photo_halt to restart.')" }], LISTINGS_DB).catch((e) => log('alert not written: ' + safe(e)));
     throw new Stop('3 MLS Grid 429 replies in a row, backfill halted');
   }
+  const ra = Number(r.headers.get('retry-after'));
+  const waitMs = (Number.isFinite(ra) && ra > 0 ? ra * 1000 : 60000) * in429;
+  if (waitMs > timeLeft() - 120000) throw new Stop('MLS Grid asked to wait longer than this run has left');
   log('MLS Grid asked to slow down, waiting ' + Math.round(waitMs / 1000) + ' s');
   await sleep(waitMs);
 }
 async function mlsQuery(ids){
-  for (;;){
+  for (let tries = 1; ; tries++){
     await pace(5e6);
     const filter = "OriginatingSystemName eq '" + OSN + "' and ListingId in (" + ids.map((x) => lit(x)).join(',') + ')';
     const u = MLS + '?$filter=' + encodeURIComponent(filter) + '&$expand=Media&$top=1000';
     const r = await fetch(u, { headers: { 'Authorization': 'Bearer ' + MLS_TOKEN, 'Accept-Encoding': 'gzip, deflate' } });
     const text = await r.text();
-    await budget.add(Buffer.byteLength(text));
+    await count(Buffer.byteLength(text));
     if (r.status === 429){ await on429(r); continue; }
+    if (r.status >= 500 && tries < 3){ await sleep(30000 * tries); continue; }
     if (!r.ok) throw new Error('MLS Grid HTTP ' + r.status);
     in429 = 0;
     return JSON.parse(text).value || [];
   }
 }
+class Expired extends Error {}
 // A photo link works once. On a 429 the same link is not asked for again; the photo waits for a later query.
-async function download(url){
+async function download(url, queriedAt){
+  if (Date.now() - queriedAt > LINK_MAX_MS) throw new Expired('link too old');
   await pace(Math.max(avgPhoto * 1.5, 1e6));
+  if (Date.now() - queriedAt > LINK_MAX_MS) throw new Expired('link too old');
   const r = await fetch(url);
-  const buf = r.ok ? Buffer.from(await r.arrayBuffer()) : Buffer.alloc(0);
-  await budget.add(buf.length);
+  const buf = Buffer.from(await r.arrayBuffer().catch(() => new ArrayBuffer(0)));
+  await count(buf.length);
   if (r.status === 429){ await on429(r); throw new Error('photo 429'); }
   if (!r.ok) throw new Error('photo HTTP ' + r.status);
   in429 = 0; photoBytes += buf.length; photoCount++; avgPhoto = photoBytes / photoCount;
@@ -177,6 +185,7 @@ async function heartbeat(){
     while (await syncBusy()){ if (timeLeft() < 120000) throw new Stop('time used while waiting for the sync'); await sleep(60000); }
   }
   await d1([{ sql: "INSERT OR REPLACE INTO sync_state (k, v) VALUES ('photo_busy', " + lit(new Date().toISOString()) + ')' }]);
+  lastBeat = Date.now();
 }
 
 const hashOf = (mediaKey) => crypto.createHash('sha1').update(String(mediaKey)).digest('hex').slice(0, 12);
@@ -189,32 +198,43 @@ async function shrinkAndSave(cand, h, raw){
   await r2Do('PUT', cand.listing_key + '/' + h + '.webp', img);
 }
 // One home: download the new photos, keep the ones already hosted, delete the ones that left.
+// Returns true when every photo is in place.
 async function doHome(cand, rec, prevKeys, queriedAt){
   const prev = new Set(prevKeys);
   const media = (rec.Media || []).filter((m) => m.MediaKey && m.MediaURL && (!m.MediaCategory || /photo/i.test(m.MediaCategory)))
     .sort((a, b) => (a.Order ?? 999) - (b.Order ?? 999)).slice(0, MAX_PHOTOS);
   const done = [], jobs = [];
-  let complete = true, sinceBeat = 0, stop = null;
-  for (const m of media){
-    const h = hashOf(m.MediaKey);
-    if (prev.has(h)){ done.push(h); n.kept++; continue; }
-    if (timeLeft() < 60000 || calls >= CALL_CAP || Date.now() - queriedAt > LINK_MAX_MS){ complete = false; break; }
-    if (++sinceBeat % 10 === 0) await heartbeat();
-    let raw;
-    try { raw = await download(m.MediaURL); }
-    catch (e){ if (e instanceof Stop){ stop = e; complete = false; break; } n.failed++; complete = false; continue; }
-    while (running.size >= POOL) await Promise.race(running);
-    const job = shrinkAndSave(cand, h, raw).then(() => { done.push(h); n.stored++; }, () => { n.failed++; complete = false; });
-    const tracked = job.finally(() => running.delete(tracked));
-    running.add(tracked); jobs.push(tracked);
+  let complete = true, stop = null;
+  try {
+    for (const m of media){
+      const h = hashOf(m.MediaKey);
+      if (prev.has(h)){ done.push(h); n.kept++; continue; }
+      if (timeLeft() < 60000 || calls >= CALL_CAP){ complete = false; break; }
+      let raw;
+      try { raw = await download(m.MediaURL, queriedAt); }
+      catch (e){
+        if (e instanceof Stop) throw e;
+        complete = false;
+        if (e instanceof Expired) break;
+        n.failed++; continue;
+      }
+      while (running.size >= POOL) await Promise.race(running);
+      const job = shrinkAndSave(cand, h, raw).then(() => { done.push(h); n.stored++; }, () => { n.failed++; complete = false; });
+      const tracked = job.finally(() => running.delete(tracked));
+      running.add(tracked); jobs.push(tracked);
+    }
+  } catch (e){ stop = e; complete = false; }
+  finally {
+    await Promise.all(jobs);
+    // A home left part done keeps every hosted photo MLS Grid still lists, even ones not reached this time.
+    if (!complete) for (const m of media){ const h = hashOf(m.MediaKey); if (prev.has(h) && !done.includes(h)) done.push(h); }
+    const order = new Map(media.map((m, i) => [hashOf(m.MediaKey), i]));
+    done.sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
+    await save(cand, done, prev, complete);
+    if (complete) n.homes++; else n.partial++;
   }
-  await Promise.all(jobs);
-  // keep MLS Grid's photo order
-  const order = new Map(media.map((m, i) => [hashOf(m.MediaKey), i]));
-  done.sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
-  await save(cand, done, prev, complete);
-  if (complete) n.homes++; else n.partial++;
   if (stop) throw stop;
+  return complete;
 }
 async function save(cand, done, prev, complete){
   const keep = new Set(done);
@@ -289,8 +309,10 @@ async function main(){
         let prev = []; try { prev = JSON.parse(c.keys || '[]'); } catch (e){}
         const rec = byKey.get(c.listing_key);
         if (!rec || rec.MlgCanView === false){ continue; } // the listing sync removes it; nothing to copy
-        await doHome(c, rec, prev, queriedAt);
-        if (Date.now() - queriedAt > LINK_MAX_MS) skip.delete(c.listing_key); // finish it with fresh links
+        const whole = await doHome(c, rec, prev, queriedAt);
+        // A finished home is no longer due, and one cut short by old links gets fresh links next time,
+        // so neither needs a skip entry (keeps the skip list short on a long run).
+        if (whole || Date.now() - queriedAt > LINK_MAX_MS) skip.delete(c.listing_key);
         if (timeLeft() < 60000 || calls >= CALL_CAP) break;
         if (HOMES_LIMIT && n.homes + n.partial >= HOMES_LIMIT) break;
       }
