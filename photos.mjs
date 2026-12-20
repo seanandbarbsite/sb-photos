@@ -284,7 +284,7 @@ async function main(){
   if (halt){ log('the backfill is halted after MLS Grid 429 replies; delete photo_halt in sync_state to restart'); return; }
   // One time, Dec 20: homes copied under the old 60 photo cap go back in line for their missing photos.
   // Runs once, on the first run with the 100 cap, after the last run on the old code has finished.
-  if (!ONLY.length && MAX_PHOTOS > 60 && !(await rows("SELECT v FROM sync_state WHERE k = 'cap100_reset'"))[0]){
+  if (MAX_PHOTOS > 60 && !(await rows("SELECT v FROM sync_state WHERE k = 'cap100_reset'"))[0]){
     const r = await d1([{ sql: 'UPDATE photo_state SET mod_ts = NULL WHERE listing_key IN (SELECT l.listing_key FROM listings l JOIN photo_state p ON p.listing_key = l.listing_key WHERE l.photo_count = 60 AND p.mod_ts IS NOT NULL)' },
       { sql: "INSERT OR REPLACE INTO sync_state (k, v) VALUES ('cap100_reset', " + lit(new Date().toISOString()) + ')' }]);
     log('homes at the old 60 photo cap put back in line: ' + ((r[0] && r[0].meta && r[0].meta.changes) || 0));
