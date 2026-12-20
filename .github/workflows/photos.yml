@@ -16,13 +16,18 @@ on:
         description: 'Dry run: stop after this many homes (leave empty for a normal run)'
         required: false
         default: ''
+      ids:
+        description: 'Priority run: only these listing ids (comma separated), ahead of the queue'
+        required: false
+        default: ''
 
 permissions:
   contents: read
   actions: write
 
 concurrency:
-  group: photos
+  # A priority run has its own lane. It pauses the backfill through sync_busy, the way the listing feed does.
+  group: ${{ inputs.ids && 'photos-priority' || 'photos' }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +48,8 @@ jobs:
           R2_KEY_ID: ${{ secrets.R2_KEY_ID }}
           R2_SECRET: ${{ secrets.R2_SECRET }}
           PHOTO_HOMES_LIMIT: ${{ inputs.homes }}
-          PHOTO_BUDGET_MIN: ${{ inputs.homes && '30' || '330' }}
+          PHOTO_ONLY_IDS: ${{ inputs.ids }}
+          PHOTO_BUDGET_MIN: ${{ (inputs.homes || inputs.ids) && '30' || '330' }}
           MLS_REQ_PER_SEC: ${{ vars.MLS_REQ_PER_SEC }}
           MLS_HOUR_REQS: ${{ vars.MLS_HOUR_REQS }}
           MLS_HOUR_GB: ${{ vars.MLS_HOUR_GB }}
@@ -57,7 +63,7 @@ jobs:
         run: node photos.mjs
       - name: Start the next run
         # Normal runs on main only. Not after a dry run, and not when the job stopped on 429 replies.
-        if: success() && github.ref == 'refs/heads/main' && inputs.homes == ''
+        if: success() && github.ref == 'refs/heads/main' && !inputs.homes && !inputs.ids
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run photos.yml --ref main --repo "$GITHUB_REPOSITORY"

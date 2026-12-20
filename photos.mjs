@@ -46,7 +46,10 @@ const LINK_MAX_MS = 50 * 60000;                             // MLS Grid photo li
 const MAX_PHOTOS = 60;
 const POOL = 4;                                             // photos shrunk and saved to R2 at once (not MLS Grid calls)
 const LISTINGS_DB = 'd84bf85f-215a-45e3-9e78-bbc483e0011a'; // sb-listings, for the bridge_events alert
-const PHOTO_SOURCE = E.PHOTO_SOURCE || 'copy';              // 'copy' today; 'cdn' reserved for MLS Grid's photo CDN
+const PHOTO_SOURCE = E.PHOTO_SOURCE || 'copy';
+// Priority run: only these listing ids, ahead of the queue. The running backfill is paused for it the same
+// way the listing feed pauses it (sync_busy), so MLS Grid still gets one request at a time.
+const ONLY = String(E.PHOTO_ONLY_IDS || '').split(/[\s,]+/).filter((x) => /^[A-Z0-9]{4,20}$/.test(x)).slice(0, 25);              // 'copy' today; 'cdn' reserved for MLS Grid's photo CDN
 const T0 = Date.now();
 const SECRETS = [MLS_TOKEN, CF_TOKEN, E.R2_KEY_ID, E.R2_SECRET].filter((x) => x && x.length > 3);
 
@@ -115,6 +118,7 @@ async function pace(expectBytes){
   if (calls >= CALL_CAP) throw new Stop('call cap reached');
   for (;;){
     if (Date.now() - lastBeat > 10000) await heartbeat();
+    if (ONLY.length){ const u = budget.used(); if (u.hourReqs < L.hourReqs && u.hourBytes + expectBytes < L.hourBytes && u.dayReqs < L.dayReqs && u.dayBytes + expectBytes < L.dayBytes) break; }
     const room = backfillRoom(L, budget.used());
     if (room.reqs >= 1 && room.bytes >= expectBytes) break;
     if (timeLeft() < 120000) throw new Stop('budget for this hour or day is used, the next run carries on');
@@ -179,7 +183,7 @@ async function syncBusy(){
   return !!(r && Date.now() - Date.parse(r.v) < 40 * 60000);
 }
 async function heartbeat(){
-  if (await syncBusy()){
+  if (!ONLY.length && await syncBusy()){
     await d1([{ sql: "DELETE FROM sync_state WHERE k = 'photo_busy'" }]);
     log('the listing sync is running, waiting');
     while (await syncBusy()){ if (timeLeft() < 120000) throw new Stop('time used while waiting for the sync'); await sleep(60000); }
@@ -285,16 +289,27 @@ async function main(){
   await budget.flush();
   const startUsed = budget.used();
   log('budget at start: last hour ' + startUsed.hourReqs + ' requests ' + (startUsed.hourBytes / 1e9).toFixed(2) + ' GB, last day ' + startUsed.dayReqs + ' requests ' + (startUsed.dayBytes / 1e9).toFixed(2) + ' GB');
-  let stopped = '';
+  let stopped = '', mine = null;
+  if (ONLY.length){
+    // Pause the backfill like the listing feed does, and wait for it to step aside (3 minutes at most).
+    mine = new Date().toISOString();
+    await d1([{ sql: "INSERT OR REPLACE INTO sync_state (k, v) VALUES ('sync_busy', " + lit(mine) + ')' }]);
+    for (let i = 0; i < 12; i++){
+      const hb = (await rows("SELECT v FROM sync_state WHERE k = 'photo_busy'"))[0];
+      if (!hb || Date.now() - Date.parse(hb.v) > 60000) break;
+      await sleep(15000);
+    }
+    log('priority run for ' + ONLY.length + ' listing ids');
+  }
   try {
-    await removeGone();
-    await sweep();
+    if (!ONLY.length){ await removeGone(); await sweep(); }
     const skip = new Set();
     while (timeLeft() > 90000 && calls < CALL_CAP && !(HOMES_LIMIT && n.homes + n.partial >= HOMES_LIMIT)){
       await heartbeat();
       // Order, Sean's picks Dec 18: Premier Sotheby's homes over $800K in the 4 home page cities first (home page cards), then homes listed in the last 3 days first, then $500K and up, then the rest, newest first in each.
       // A home is due when it has no photos yet or changed since its photos were copied.
-      const not = skip.size ? ' AND l.listing_key NOT IN (' + [...skip].map(lit).join(',') + ')' : '';
+      const not = (skip.size ? ' AND l.listing_key NOT IN (' + [...skip].map(lit).join(',') + ')' : '')
+        + (ONLY.length ? ' AND l.listing_id IN (' + ONLY.map(lit).join(',') + ')' : '');
       const cands = await rows('SELECT l.listing_key, l.listing_id, l.mod_ts, p.keys FROM listings l LEFT JOIN photo_state p ON p.listing_key = l.listing_key'
         + " WHERE (p.listing_key IS NULL OR p.mod_ts IS NULL OR p.mod_ts != COALESCE(l.mod_ts, ''))" + not + " ORDER BY CASE WHEN l.status = 'Active' AND l.price > 800000 AND UPPER(l.city) IN ('WINTER GARDEN', 'ORLANDO', 'WINDERMERE', 'WINTER PARK') AND UPPER(l.office_name) LIKE '%PREMIER SOTHEBY%' THEN 0 WHEN l.list_date >= date('now', '-3 day') THEN 1 WHEN l.price >= 500000 THEN 2 ELSE 3 END, l.list_date DESC LIMIT 25");
       if (!cands.length) break;
@@ -321,6 +336,7 @@ async function main(){
     if (e instanceof Stop) stopped = e.message; else throw e;
   } finally {
     await budget.flush().catch(() => {});
+    if (mine) await d1([{ sql: "DELETE FROM sync_state WHERE k = 'sync_busy' AND v = " + lit(mine) }]).catch(() => {});
     await d1([{ sql: "DELETE FROM sync_state WHERE k = 'photo_busy'" }]).catch(() => {});
     // The search page's photo comes from a snapshot the listing sync writes; ask it to rewrite.
     if (n.homes || n.partial || n.gone) await d1([{ sql: "DELETE FROM sync_state WHERE k = 'snap_ok'" }]).catch(() => {});
